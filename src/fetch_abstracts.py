@@ -18,6 +18,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.parse
@@ -31,6 +32,19 @@ csv.field_size_limit(10**9)
 CACHE_SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CRITERIA_HASHES = ROOT / "data" / "manifests" / "criteria_withheld.csv.gz"
+PMID_PATTERN = re.compile(r"[0-9]+")  # ASCII digits only: str.isdigit() also accepts e.g. superscripts
+
+
+def valid_pmid(value):
+    return bool(PMID_PATTERN.fullmatch(value or ""))
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def open_text(path):
@@ -68,28 +82,71 @@ def fetch_batch(pmids, api_key=None, email=None, retries=5, timeout=90):
     raise RuntimeError(f"PubMed efetch failed after {retries} attempts: {errors[-1]}")
 
 
+class PubMedResponseError(RuntimeError):
+    """A syntactically valid efetch response that is not a usable result set."""
+
+
+def _record_from(node, pmid_path, title_paths, abstract_path):
+    pmid_node = node.find(pmid_path)
+    if pmid_node is None or not (pmid_node.text or "").strip():
+        return None, None
+    title = ""
+    for path in title_paths:
+        title_node = node.find(path)
+        if title_node is not None:
+            title = "".join(title_node.itertext()).strip()
+            if title:
+                break
+    abstract_parts = []
+    for abstract_node in node.findall(abstract_path):
+        text = "".join(abstract_node.itertext()).strip()
+        label = (abstract_node.get("Label") or "").strip()
+        if text:
+            abstract_parts.append(f"{label}: {text}" if label else text)
+    abstract = " ".join(abstract_parts)
+    return pmid_node.text.strip(), {
+        "title": title,
+        "abstract": abstract,
+        "status": "ok" if abstract else "no_abstract",
+    }
+
+
 def parse_pubmed_xml(xml_bytes):
+    """Parse an efetch PubMed XML response.
+
+    Raises ``PubMedResponseError`` for well-formed responses that are not a
+    ``PubmedArticleSet`` or that carry an ``ERROR`` element (for example a
+    temporary server error), so they count as a failed batch instead of being
+    cached as genuine non-returns. ``PubmedBookArticle`` records are parsed as
+    well as ``PubmedArticle``.
+    """
+
     root = ET.fromstring(xml_bytes)
+    if root.tag != "PubmedArticleSet":
+        detail = " ".join("".join(root.itertext()).split())[:200]
+        raise PubMedResponseError(f"unexpected efetch response root <{root.tag}>: {detail!r}")
+    errors = [" ".join("".join(node.itertext()).split()) for node in root.iter("ERROR")]
+    if errors:
+        raise PubMedResponseError(f"efetch response reported an error: {errors[0][:200]!r}")
     records = {}
     for article in root.iter("PubmedArticle"):
-        pmid_node = article.find(".//MedlineCitation/PMID")
-        if pmid_node is None or not (pmid_node.text or "").strip():
-            continue
-        pmid = pmid_node.text.strip()
-        title_node = article.find(".//Article/ArticleTitle")
-        title = "".join(title_node.itertext()).strip() if title_node is not None else ""
-        abstract_parts = []
-        for abstract_node in article.findall(".//Article/Abstract/AbstractText"):
-            text = "".join(abstract_node.itertext()).strip()
-            label = (abstract_node.get("Label") or "").strip()
-            if text:
-                abstract_parts.append(f"{label}: {text}" if label else text)
-        abstract = " ".join(abstract_parts)
-        records[pmid] = {
-            "title": title,
-            "abstract": abstract,
-            "status": "ok" if abstract else "no_abstract",
-        }
+        pmid, record = _record_from(
+            article,
+            ".//MedlineCitation/PMID",
+            (".//Article/ArticleTitle",),
+            ".//Article/Abstract/AbstractText",
+        )
+        if pmid:
+            records[pmid] = record
+    for book in root.iter("PubmedBookArticle"):
+        pmid, record = _record_from(
+            book,
+            ".//BookDocument/PMID",
+            (".//BookDocument/ArticleTitle", ".//BookDocument/Book/BookTitle"),
+            ".//BookDocument/Abstract/AbstractText",
+        )
+        if pmid:
+            records[pmid] = record
     return records
 
 
@@ -125,6 +182,15 @@ def cache_statuses(connection, pmids):
         query = f"SELECT pmid, status FROM pubmed_records WHERE pmid IN ({placeholders})"
         statuses.update(connection.execute(query, batch).fetchall())
     return statuses
+
+
+def cached_record_with_time(connection, pmid):
+    row = connection.execute(
+        "SELECT title, abstract, status, fetched_utc FROM pubmed_records WHERE pmid = ?", (pmid,)
+    ).fetchone()
+    if row is None:
+        return None
+    return {"title": row[0], "abstract": row[1], "status": row[2], "fetched_utc": row[3]}
 
 
 def cached_record(connection, pmid):
@@ -189,6 +255,13 @@ def read_rows(path):
 
 
 def criteria_by_review(path):
+    """Return {review_id: (text, source)} from one criteria manifest.
+
+    A review listed twice with different text is rejected rather than silently
+    resolved to the last row. ``source`` is ``None`` when the file has no
+    ``source`` column.
+    """
+
     fields, rows = read_rows(path)
     if "review_id" not in fields:
         raise ValueError("criteria manifest must contain review_id")
@@ -198,31 +271,60 @@ def criteria_by_review(path):
             "criteria manifest must contain eligibility_criteria, selection_criteria, or criteria"
         )
     criteria_column = candidates[0]
-    return {row["review_id"]: row.get(criteria_column) or "" for row in rows}
+    has_source = "source" in fields
+    result = {}
+    for row in rows:
+        review_id = (row.get("review_id") or "").strip()
+        if not review_id:
+            raise ValueError(f"criteria manifest {path} has a row without review_id")
+        text = row.get(criteria_column) or ""
+        source = ((row.get("source") or "").strip().lower() or None) if has_source else None
+        if review_id in result and result[review_id] != (text, source):
+            raise ValueError(f"review {review_id!r} has conflicting criteria rows in {path}")
+        result[review_id] = (text, source)
+    return result
 
 
 def merge_criteria(paths):
-    """Merge one or more criteria manifests; the same review must not carry two different texts."""
+    """Merge criteria manifests; a review must not carry two different texts or sources.
+
+    Whitespace-only criteria count as missing. Returns ``(texts, sources)``.
+    """
 
     merged = {}
+    sources = {}
     for path in paths:
-        for review_id, text in criteria_by_review(path).items():
-            if not text:
+        for review_id, (text, source) in criteria_by_review(path).items():
+            if not text.strip():
                 continue
             if review_id in merged and merged[review_id] != text:
                 raise ValueError(f"review {review_id!r} has different criteria text in two --criteria files")
+            if source and sources.get(review_id) and sources[review_id] != source:
+                raise ValueError(f"review {review_id!r} is attributed to two sources in --criteria files")
             merged[review_id] = text
-    return merged
+            if source:
+                sources[review_id] = source
+    return merged, sources
 
 
 def withheld_criteria_hashes(path):
+    """Return the withheld-passage hashes, or ``None`` when the manifest is absent."""
+
     if not path or not os.path.exists(path):
-        return {}
+        return None
     _, rows = read_rows(path)
     return {row["review_id"]: row["text_sha256"] for row in rows if row.get("text_sha256")}
 
 
 def check_withheld_criteria(criteria, hashes):
+    if hashes is None:
+        return {
+            "hash_manifest_available": False,
+            "withheld_reviews_supplied": None,
+            "withheld_reviews_hash_match": None,
+            "withheld_reviews_hash_mismatch": None,
+            "withheld_reviews_hash_mismatch_examples": [],
+        }
     supplied = sorted(set(criteria) & set(hashes))
     mismatched = [
         review_id
@@ -230,6 +332,7 @@ def check_withheld_criteria(criteria, hashes):
         if hashlib.sha256(criteria[review_id].encode("utf-8")).hexdigest() != hashes[review_id]
     ]
     return {
+        "hash_manifest_available": True,
         "withheld_reviews_supplied": len(supplied),
         "withheld_reviews_hash_match": len(supplied) - len(mismatched),
         "withheld_reviews_hash_mismatch": len(mismatched),
@@ -254,8 +357,15 @@ def main():
     )
     parser.add_argument(
         "--criteria-hashes",
-        default=str(DEFAULT_CRITERIA_HASHES),
-        help="withheld-criteria hash manifest used to verify criteria you supply yourself",
+        default=None,
+        help="withheld-criteria hash manifest used to verify criteria you supply yourself "
+        "(default: the released manifest; an explicitly named file must exist)",
+    )
+    parser.add_argument(
+        "--strict-criteria-hashes",
+        action="store_true",
+        help="fail, writing no CSV, if a supplied withheld passage differs from its recorded hash "
+        "or the hash manifest is unavailable (use for reproduction runs)",
     )
     parser.add_argument("--out", required=True)
     parser.add_argument(
@@ -288,6 +398,8 @@ def main():
         parser.error("--batch must be between 1 and 200")
     if args.retries < 1:
         parser.error("--retries must be positive")
+    if args.criteria_hashes is not None and not os.path.exists(args.criteria_hashes):
+        parser.error(f"--criteria-hashes file not found: {args.criteria_hashes}")
 
     cache_path = args.cache or f"{args.out}.pubmed-cache.sqlite3"
     audit_path = args.audit or f"{args.out}.audit.json"
@@ -295,8 +407,27 @@ def main():
     required = {"review_id", "candidate_pmid", "label"}
     if missing := required.difference(fields):
         parser.error(f"labels manifest is missing columns: {sorted(missing)}")
-    criteria = merge_criteria(args.criteria)
-    withheld_check = check_withheld_criteria(criteria, withheld_criteria_hashes(args.criteria_hashes))
+    criteria, criteria_sources = merge_criteria(args.criteria)
+    label_sources = {}
+    for row in label_rows:
+        review_id = row["review_id"]
+        source = (row.get("source") or "").strip().lower()
+        if label_sources.setdefault(review_id, source) != source:
+            raise ValueError(
+                f"review_id {review_id!r} occurs under two sources in the labels manifest; "
+                "criteria are joined on review_id and would be ambiguous"
+            )
+        expected = criteria_sources.get(review_id)
+        if source and expected and source != expected:
+            raise ValueError(
+                f"criteria for review {review_id!r} belong to source {expected!r}, "
+                f"but its label rows are source {source!r}"
+            )
+    hashes_path = args.criteria_hashes or str(DEFAULT_CRITERIA_HASHES)
+    hashes = withheld_criteria_hashes(hashes_path)
+    withheld_check = check_withheld_criteria(criteria, hashes)
+    if hashes is None:
+        print("warning: withheld-criteria hash manifest not found; supplied passages are unverified", flush=True)
     if withheld_check["withheld_reviews_hash_mismatch"]:
         print(
             f"warning: {withheld_check['withheld_reviews_hash_mismatch']} supplied criteria passages differ "
@@ -309,7 +440,7 @@ def main():
         {
             (row.get("candidate_pmid") or "").strip()
             for row in label_rows
-            if (row.get("candidate_pmid") or "").strip().isdigit()
+            if valid_pmid((row.get("candidate_pmid") or "").strip())
             and (args.missing_criteria == "keep" or row["review_id"] in criteria)
         },
         key=int,
@@ -380,6 +511,15 @@ def main():
     ]
     output_count = 0
     excluded = Counter()
+    excluded_positive = Counter()
+    used_fetch_times = []
+    output_label_counts = Counter()
+
+    def exclude(reason, row):
+        excluded[reason] += 1
+        if (row.get("label") or "").strip() in ("1", "1.0"):
+            excluded_positive[reason] += 1
+
     missing_criteria_reviews = set()
     with open(temporary_output, "w", encoding="utf-8", newline="") as output_handle:
         writer = csv.DictWriter(output_handle, fieldnames=output_fields)
@@ -389,28 +529,28 @@ def main():
             if review_id not in criteria:
                 missing_criteria_reviews.add(review_id)
                 if args.missing_criteria == "exclude":
-                    excluded["missing_criteria"] += 1
+                    exclude("missing_criteria", row)
                     continue
                 if args.missing_criteria == "error":
-                    excluded["missing_criteria_error"] += 1
+                    exclude("missing_criteria_error", row)
                     continue
             pmid = (row.get("candidate_pmid") or "").strip()
-            if not pmid.isdigit():
-                excluded["invalid_or_missing_pmid"] += 1
+            if not valid_pmid(pmid):
+                exclude("invalid_or_missing_pmid", row)
                 continue
-            record = cached_record(cache_connection, pmid)
+            record = cached_record_with_time(cache_connection, pmid)
             if record is None:
-                excluded["unavailable_after_fetch_failure"] += 1
+                exclude("unavailable_after_fetch_failure", row)
                 continue
             if record.get("status") == "not_returned":
-                excluded["not_returned_by_pubmed"] += 1
+                exclude("not_returned_by_pubmed", row)
                 continue
             if not record.get("abstract"):
                 if args.missing_abstract == "error":
-                    excluded["missing_abstract_error"] += 1
+                    exclude("missing_abstract_error", row)
                     continue
                 if args.missing_abstract == "exclude":
-                    excluded["no_abstract"] += 1
+                    exclude("no_abstract", row)
                     continue
             label = (row.get("label") or "").strip()
             if label not in ("0", "1", "0.0", "1.0"):
@@ -427,6 +567,9 @@ def main():
                 }
             )
             output_count += 1
+            output_label_counts[str(int(float(label)))] += 1
+            if record.get("fetched_utc"):
+                used_fetch_times.append(record["fetched_utc"])
 
     requested_status = Counter(statuses[pmid] for pmid in pmids if pmid in statuses)
     fatal_reasons = []
@@ -436,14 +579,28 @@ def main():
         fatal_reasons.append(
             f"{excluded['missing_criteria_error']} rows have no criteria under --missing-criteria error"
         )
+    if args.strict_criteria_hashes and hashes is None:
+        fatal_reasons.append("withheld-criteria hash manifest unavailable under --strict-criteria-hashes")
+    if args.strict_criteria_hashes and withheld_check["withheld_reviews_hash_mismatch"]:
+        fatal_reasons.append(
+            f"{withheld_check['withheld_reviews_hash_mismatch']} supplied criteria passages differ from "
+            "their recorded hash under --strict-criteria-hashes"
+        )
     if excluded["missing_abstract_error"]:
         fatal_reasons.append(
             f"{excluded['missing_abstract_error']} rows have no abstract under --missing-abstract error"
         )
     audit = {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "inputs": {"labels": args.labels, "criteria": args.criteria},
+        "input_sha256": {
+            "labels": sha256_file(args.labels),
+            "criteria": [sha256_file(path) for path in args.criteria],
+            "criteria_hashes": sha256_file(hashes_path) if hashes is not None else None,
+        },
+        "output_sha256": None if fatal_reasons else sha256_file(temporary_output),
+        "retrieval_utc_range": [min(used_fetch_times), max(used_fetch_times)] if used_fetch_times else None,
         "outputs": {"csv": args.out, "cache": cache_path, "audit": audit_path},
         "input_rows": len(label_rows),
         "unique_valid_pmids": len(pmids),
@@ -451,7 +608,10 @@ def main():
         "pmids_requested_this_run": len(pending),
         "requested_pmid_status": dict(sorted(requested_status.items())),
         "output_rows": output_count,
+        "output_rows_by_label": dict(sorted(output_label_counts.items())),
         "excluded_rows_by_reason": dict(sorted(excluded.items())),
+        "excluded_positive_rows_by_reason": {reason: excluded_positive[reason] for reason in sorted(excluded)},
+        "strict_criteria_hashes": args.strict_criteria_hashes,
         "missing_criteria_policy": args.missing_criteria,
         "withheld_criteria_check": withheld_check,
         "reviews_missing_criteria": len(missing_criteria_reviews),

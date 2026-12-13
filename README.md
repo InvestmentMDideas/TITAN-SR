@@ -30,7 +30,7 @@ src/
   train.py              fine-tune one biomedical BERT checkpoint
   inference.py          score citations with a selected local ensemble
   evaluate.py           review metrics and review-level bootstrap CIs
-  llm_benchmark.py      stateless commercial-chatbot benchmark scaffold
+  llm_benchmark.py      stateless commercial-chatbot benchmark scaffold (strict labels, failure audit)
   analyses/
     leakage.py          title overlap + within-review positive control
     lock_threshold.py   lock a validation threshold, evaluate a holdout
@@ -99,11 +99,11 @@ python src/fetch_abstracts.py \
   --audit data/reconstructed/trackb.audit.json
 ```
 
-The audit reports how many supplied passages match the recorded hashes. Rows whose review has no criteria are excluded by default (`--missing-criteria exclude`), never scored against an empty criteria string.
+The audit reports how many supplied passages match the recorded hashes; pass `--strict-criteria-hashes` to fail instead of warning when a passage differs or the hash manifest is unavailable (recommended for reproduction runs). Rows whose review has no criteria, including whitespace-only criteria, are excluded by default (`--missing-criteria exclude`), never scored against an empty criteria string. A review listed twice with different criteria, in one file or across files, is an error, and criteria whose `source` disagrees with the label rows' `source` are rejected.
 
-`fetch_abstracts.py` resumes from its transactional SQLite cache. It writes an audit for exclusions and fails without producing a partial CSV when a network batch fails; use `--allow-partial` only for an explicitly incomplete exploratory run. Records successfully returned by PubMed but lacking abstracts are audited and excluded by default.
+`fetch_abstracts.py` resumes from its transactional SQLite cache. It writes an audit for exclusions and fails without producing a partial CSV when a network batch fails, including a well-formed efetch reply that carries an error instead of records; use `--allow-partial` only for an explicitly incomplete exploratory run. Records successfully returned by PubMed but lacking abstracts are audited and excluded by default. Exclusions are counted overall and for positive rows separately, because abstract availability can depend on the label. The audit also records SHA-256 hashes of every input and of the output CSV, and the retrieval-time range of the PubMed records used, since PubMed content can change between reconstructions.
 
-`materialize_splits.py` resolves the source prefixes omitted from the label manifests, removes duplicate review/citation rows, excludes conflicting within-review labels by default, and prevents one PMID from crossing split boundaries. Test is retained over validation, and validation over training. Its audit verifies the split metadata against the assignments; the incorrect original header counts in the included split have been recomputed from those assignments.
+`materialize_splits.py` resolves the source prefixes omitted from the label manifests, removes duplicate review/citation rows, excludes conflicting within-review labels by default, excludes rows whose candidate PMID is the review's own PMID, and prevents one PMID from crossing split boundaries. Test is retained over validation, and validation over training. Its audit verifies the split metadata against the assignments, and reports the effective cohort per split (reviews and positives retained, and reviews emptied by cleaning). The incorrect original header counts in the included split have been recomputed from those assignments. See [data/README.md](data/README.md) for the exact rules.
 
 The commands above retrain nondeterministic checkpoints on the released data; they do not recreate the manuscript weights, its withheld Track B criteria, or its missing Chan component.
 
@@ -118,7 +118,7 @@ checkpoints/
   pubmedbert_allsource/
 ```
 
-Then use the primary configuration. `--verify-reference-hashes` checks the single `model.safetensors` in each directory against `config/ensemble.json` before loading it.
+Then use the primary configuration. `--verify-reference-hashes` checks the single `model.safetensors` in each directory against `config/ensemble.json` before loading it, plus any other files a member lists under `reference_files`. Tokenizer and configuration files without a reference hash are reported as unverified. Every inference run writes `OUT.provenance.json` with the variant, normalized weights, `max_length`, the SHA-256 of the input, output and every member file, and the positive-class index used. Only single-logit or two-class heads are accepted. Rows with blank eligibility criteria are rejected unless `--allow-blank-criteria` is given, as are rows with neither a title nor an abstract. Output keeps a record identifier per citation (`ids`, from `row_id` or `candidate_pmid`).
 
 ```bash
 python src/inference.py \
@@ -134,12 +134,12 @@ Do not use reference-hash verification with newly retrained weights; stochastic 
 
 ## Metric semantics
 
-Fixed-recall metrics include every record tied at the cutoff score, making results conservative and independent of row order. The evaluator reports both:
+Fixed-recall metrics include every record tied at the cutoff score, making results conservative and independent of row order. Each review's metrics keep the achieved recall, threshold and number screened at both targets, because ties and small positive counts can push achieved recall above the target. Scores must be finite and within [0, 1]; a null score (for example a failed chatbot call) is rejected. The evaluator reports both:
 
 - `work_saved_at_95_recall`: the raw fraction left unscreened; and
 - `wss_at_95_recall`: Cohen's work saved over random sampling, `work_saved - 0.05`.
 
-Inference output includes titles and can be passed to `src/analyses/leakage.py`. Equal prediction scores receive equal average percentiles in that analysis.
+Inference output includes titles and can be passed to `src/analyses/leakage.py`. Equal prediction scores receive equal average percentiles in that analysis. Titles are matched after Unicode-aware normalization; titles too short or missing to match are reported separately and counted as neither seen nor unseen. The analysis prints how many reviews contribute to the pooled seen/unseen medians and to the paired within-review difference, which are different estimands.
 
 Historical multi-variant score JSONs can be replayed explicitly with
 `--score-key 2model` or `--score-key 3model`; newly generated inference output
@@ -154,7 +154,7 @@ python src/analyses/lock_threshold.py \
   --target_recall 0.99
 ```
 
-The threshold is selected from validation positives and uses an inclusive `>=` comparator. All cutoff ties are retained, and the command prints the achieved validation recall rather than assuming it equals the requested target. Validation and holdout data pass the same input check (equal-length one-dimensional arrays, binary 0/1 labels, finite scores), so malformed input raises an error. Alongside holdout recall, the command reports pooled specificity and the fraction of records screened at the locked threshold, the deployment cost of using that threshold unchanged.
+The threshold is selected from validation positives and uses an inclusive `>=` comparator. It is printed at full precision; add `--out locked.json` for a machine-readable copy, so that rounding never moves the cutoff. All cutoff ties are retained, and the command prints the achieved validation recall rather than assuming it equals the requested target. Validation and holdout data pass the same input check (equal-length one-dimensional arrays, binary 0/1 labels, finite scores in [0, 1]), so malformed input raises an error. Alongside holdout recall, the command reports pooled specificity and the fraction of records screened at the locked threshold, the deployment cost of using that threshold unchanged. It also reports how many holdout reviews have no positives: recall is undefined for them, so they are left out of the per-review recall denominator.
 
 ## Tests
 

@@ -14,11 +14,15 @@ import gzip
 import hashlib
 import json
 import os
+import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 csv.field_size_limit(10**9)
 SOURCE_PREFIX = {"pmc": "pmc_", "trackb": "tb_", "tb": "tb_", "chan": "chan_"}
+PREFIX_SOURCE = {"pmc_": "pmc", "tb_": "trackb", "chan_": "chan"}
+ASCII_DIGITS = re.compile(r"[0-9]+")
+TRACKB_PMID_FILENAME = re.compile(r"([0-9]+)\.pdf", re.IGNORECASE)
 
 
 def open_text(path):
@@ -27,7 +31,9 @@ def open_text(path):
     return open(path, encoding="utf-8", errors="replace", newline="")
 
 
-def read_inputs(paths):
+def read_inputs(paths, required):
+    """Read every input CSV, checking the required columns in each file's own header."""
+
     rows = []
     fieldnames = []
     for path in paths:
@@ -35,6 +41,8 @@ def read_inputs(paths):
             reader = csv.DictReader(handle)
             if not reader.fieldnames:
                 raise ValueError(f"input has no header: {path}")
+            if missing := set(required).difference(reader.fieldnames):
+                raise ValueError(f"input {path} is missing columns: {sorted(missing)}")
             for field in reader.fieldnames:
                 if field not in fieldnames:
                     fieldnames.append(field)
@@ -45,12 +53,47 @@ def read_inputs(paths):
     return fieldnames, rows
 
 
+def assignment_source(assignment_id, assignment):
+    declared = (assignment.get("source") or "").strip().lower()
+    if declared:
+        return "trackb" if declared == "tb" else declared
+    for prefix, source in PREFIX_SOURCE.items():
+        if assignment_id.startswith(prefix):
+            return source
+    return None
+
+
 def resolve_assignment_id(row, assignments):
+    """Map a manifest row to its source-prefixed split assignment.
+
+    A row with a known ``source`` is resolved only within that source: the
+    source's own prefix, or the raw ID if it already carries that prefix. The
+    assignment must not declare a different source. Only rows without a
+    recognised source fall back to trying every prefix, and those must match
+    exactly one assignment.
+    """
+
     review_id = (row.get("review_id") or "").strip()
     source = (row.get("source") or "").strip().lower()
-    candidates = [review_id]
     if source in SOURCE_PREFIX:
-        candidates.append(SOURCE_PREFIX[source] + review_id)
+        prefix = SOURCE_PREFIX[source]
+        candidates = [prefix + review_id]
+        if review_id.startswith(prefix):
+            candidates.insert(0, review_id)
+        matches = [candidate for candidate in dict.fromkeys(candidates) if candidate in assignments]
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous split assignment for {source} review {review_id!r}: {matches}")
+        if not matches:
+            return None
+        declared = assignment_source(matches[0], assignments[matches[0]])
+        canonical = "trackb" if source == "tb" else source
+        if declared and declared != canonical:
+            raise ValueError(
+                f"review {review_id!r} has source {source!r} but assignment {matches[0]!r} "
+                f"declares source {declared!r}"
+            )
+        return matches[0]
+    candidates = [review_id]
     if review_id.startswith("PMC"):
         candidates.append("pmc_" + review_id)
     candidates.extend(("pmc_" + review_id, "tb_" + review_id, "chan_" + review_id))
@@ -59,6 +102,28 @@ def resolve_assignment_id(row, assignments):
         return matches[0]
     if len(matches) > 1:
         raise ValueError(f"ambiguous split assignment for review {review_id!r}: {matches}")
+    return None
+
+
+def citation_key(row, key_column):
+    """Canonical citation identifier: validated numeric PMIDs lose leading zeros."""
+
+    value = (row.get(key_column) or "").strip()
+    if key_column == "candidate_pmid" and ASCII_DIGITS.fullmatch(value):
+        return str(int(value))
+    return value
+
+
+def review_pmid(row):
+    """The review's own PMID when known: a review_pmid column, or a Track B ``<PMID>.pdf`` filename."""
+
+    explicit = (row.get("review_pmid") or "").strip()
+    if ASCII_DIGITS.fullmatch(explicit):
+        return str(int(explicit))
+    if (row.get("source") or "").strip().lower() in ("trackb", "tb"):
+        match = TRACKB_PMID_FILENAME.fullmatch((row.get("review_id") or "").strip())
+        if match:
+            return str(int(match.group(1)))
     return None
 
 
@@ -82,34 +147,54 @@ def stable_row_id(row, key_column):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+PAYLOAD_FIELDS = ("title", "abstract", "criteria")
+
+
 def deduplicate_review_keys(rows, key_column, conflict_policy):
+    """Collapse repeated (review, citation) rows within one resolved split assignment.
+
+    Rows are grouped on ``split_assignment_id`` and the canonical citation key,
+    so the same raw review ID from two sources is never merged, and IDs that
+    differ only by whitespace are. Same-label duplicates whose title, abstract
+    or criteria differ are kept once but counted and listed in the audit.
+    Rows without a citation key cannot be checked and are returned separately.
+    """
+
     grouped = defaultdict(list)
     without_key = []
     for row in rows:
-        citation_id = (row.get(key_column) or "").strip()
-        if not citation_id:
+        key = citation_key(row, key_column)
+        if not key:
             without_key.append(row)
         else:
-            grouped[(row["review_id"], citation_id)].append(row)
+            grouped[(row["split_assignment_id"], key)].append(row)
 
-    kept = list(without_key)
+    kept = []
     stats = Counter()
     conflict_examples = []
+    payload_examples = []
     for key, group in grouped.items():
         labels = {row["label"] for row in group}
         if len(labels) > 1:
             stats["conflicting_review_citation_keys"] += 1
             stats["conflicting_rows"] += len(group)
+            stats["conflicting_positive_rows"] += sum(row["label"] == "1" for row in group)
             if len(conflict_examples) < 20:
-                conflict_examples.append({"review_id": key[0], key_column: key[1], "labels": sorted(labels)})
+                conflict_examples.append({"split_assignment_id": key[0], key_column: key[1], "labels": sorted(labels)})
             if conflict_policy == "error":
                 raise ValueError(f"conflicting labels for review/citation key {key}")
             if conflict_policy == "keep":
                 kept.extend(group)
             continue
+        if len(group) > 1:
+            payloads = {tuple((row.get(field) or "").strip() for field in PAYLOAD_FIELDS) for row in group}
+            if len(payloads) > 1:
+                stats["same_label_duplicate_keys_with_differing_payload"] += 1
+                if len(payload_examples) < 20:
+                    payload_examples.append({"split_assignment_id": key[0], key_column: key[1], "rows": len(group)})
         kept.append(group[0])
         stats["duplicate_same_label_rows_removed"] += len(group) - 1
-    return kept, stats, conflict_examples
+    return kept, without_key, stats, conflict_examples, payload_examples
 
 
 def remove_cross_split_overlap(rows, key_column, priority):
@@ -121,7 +206,7 @@ def remove_cross_split_overlap(rows, key_column, priority):
     highest_priority = {}
     crossed = defaultdict(set)
     for row in rows:
-        key = (row.get(key_column) or "").strip()
+        key = citation_key(row, key_column)
         if not key:
             continue
         crossed[key].add(row["split"])
@@ -131,7 +216,7 @@ def remove_cross_split_overlap(rows, key_column, priority):
     kept = []
     removed = Counter()
     for row in rows:
-        key = (row.get(key_column) or "").strip()
+        key = citation_key(row, key_column)
         if key and row["split"] != highest_priority[key]:
             removed[row["split"]] += 1
         else:
@@ -184,6 +269,20 @@ def main():
         default="test,val,train",
         help="retention priority when a citation identifier crosses splits",
     )
+    parser.add_argument(
+        "--blank-keys",
+        choices=("keep", "exclude", "error"),
+        default="keep",
+        help="rows without a citation identifier bypass duplicate and cross-split checks; "
+        "keep (default, counted in the audit), exclude, or fail",
+    )
+    parser.add_argument(
+        "--self-matches",
+        choices=("exclude", "keep"),
+        default="exclude",
+        help="rows whose candidate PMID is the review's own PMID (review_pmid column, or a Track B "
+        "<PMID>.pdf filename): exclude (default) or keep",
+    )
     parser.add_argument("--audit", default=None)
     args = parser.parse_args()
 
@@ -193,14 +292,16 @@ def main():
     if not isinstance(assignments, dict):
         parser.error("split JSON must contain an assignments object")
 
-    fieldnames, input_rows = read_inputs(args.input)
-    required = {"review_id", "label", args.key_column}
-    if missing := required.difference(fieldnames):
-        parser.error(f"input CSVs are missing columns: {sorted(missing)}")
+    try:
+        fieldnames, input_rows = read_inputs(args.input, {"review_id", "label", args.key_column})
+    except ValueError as exc:
+        parser.error(str(exc))
 
     assigned_rows = []
     unassigned = Counter()
+    self_matches = Counter()
     for row in input_rows:
+        row["review_id"] = (row.get("review_id") or "").strip()
         assignment_id = resolve_assignment_id(row, assignments)
         if assignment_id is None:
             unassigned[row.get("review_id", "")] += 1
@@ -209,6 +310,12 @@ def main():
         row["split_assignment_id"] = assignment_id
         row["split"] = assignments[assignment_id]["split"]
         row["row_id"] = stable_row_id(row, args.key_column)
+        own_pmid = review_pmid(row)
+        if own_pmid and args.key_column == "candidate_pmid" and citation_key(row, args.key_column) == own_pmid:
+            self_matches["rows"] += 1
+            self_matches["positive_rows"] += row["label"] == "1"
+            if args.self_matches == "exclude":
+                continue
         assigned_rows.append(row)
     if unassigned and args.unassigned == "error":
         examples = list(unassigned)[:10]
@@ -217,9 +324,21 @@ def main():
             f"examples: {examples}"
         )
 
-    deduplicated, duplicate_stats, conflict_examples = deduplicate_review_keys(
+    keyed_rows, blank_key_rows, duplicate_stats, conflict_examples, payload_examples = deduplicate_review_keys(
         assigned_rows, args.key_column, args.conflicts
     )
+    blank_keys = {
+        "rows": len(blank_key_rows),
+        "positive_rows": sum(row["label"] == "1" for row in blank_key_rows),
+        "reviews": len({row["split_assignment_id"] for row in blank_key_rows}),
+        "policy": args.blank_keys,
+    }
+    if blank_key_rows and args.blank_keys == "error":
+        raise ValueError(
+            f"{len(blank_key_rows)} rows have no {args.key_column}; they cannot be deduplicated or "
+            "checked for cross-split overlap (use --blank-keys keep or exclude)"
+        )
+    deduplicated = keyed_rows + (blank_key_rows if args.blank_keys == "keep" else [])
     clean_rows, cross_split_removed, overlapping_keys = remove_cross_split_overlap(
         deduplicated,
         args.key_column,
@@ -265,9 +384,36 @@ def main():
             "actual": actual_items,
         }
 
+    # Effective cohort: what each split actually retains after every exclusion.
+    retained = defaultdict(lambda: {"reviews": set(), "rows": 0, "positive_rows": 0})
+    for row in clean_rows:
+        entry = retained[row["split"]]
+        entry["reviews"].add(row["split_assignment_id"])
+        entry["rows"] += 1
+        entry["positive_rows"] += row["label"] == "1"
+    assigned_with_rows = defaultdict(set)
+    assigned_positive_rows = Counter()
+    for row in input_rows:
+        if row.get("split_assignment_id"):
+            assigned_with_rows[row["split"]].add(row["split_assignment_id"])
+            assigned_positive_rows[row["split"]] += row["label"] == "1"
+    retained_by_split = {}
+    for split_name in split_names:
+        entry = retained[split_name]
+        emptied = assigned_with_rows[split_name] - entry["reviews"]
+        retained_by_split[split_name] = {
+            "reviews_with_input_rows": len(assigned_with_rows[split_name]),
+            "reviews_retained": len(entry["reviews"]),
+            "reviews_emptied_by_cleaning": len(emptied),
+            "reviews_emptied_examples": sorted(emptied)[:20],
+            "input_positive_rows": assigned_positive_rows[split_name],
+            "rows_retained": entry["rows"],
+            "positive_rows_retained": entry["positive_rows"],
+        }
+
     audit_path = args.audit or os.path.join(args.out_dir, "materialization.audit.json")
     audit = {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "inputs": args.input,
         "split_file": args.splits,
@@ -279,11 +425,17 @@ def main():
         "unassigned_reviews": len(unassigned),
         "unassigned_rows": sum(unassigned.values()),
         "unassigned_review_examples": list(unassigned)[:20],
+        "self_match_policy": args.self_matches,
+        "self_match_rows": self_matches["rows"],
+        "self_match_positive_rows": self_matches["positive_rows"],
         "duplicate_handling": dict(duplicate_stats),
         "conflict_examples": conflict_examples,
+        "differing_payload_duplicate_examples": payload_examples,
+        "blank_citation_keys": blank_keys,
         "cross_split_overlapping_keys": overlapping_keys,
         "cross_split_rows_removed": dict(cross_split_removed),
         "output_rows_by_split": dict(output_counts),
+        "retained_by_split": retained_by_split,
         "assignment_reviews_by_split": dict(assignment_counts),
         "assignment_items_by_split": dict(assignment_item_counts),
         "split_metadata_discrepancies": metadata_discrepancies,

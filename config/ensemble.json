@@ -24,7 +24,7 @@
     }
   ],
   "sensitivity_two_model_50_50": {
-    "note": "Statistically equivalent simpler ensemble (paired per-review S@99R difference -0.002, 95% CI -0.041 to +0.009).",
+    "note": "Simpler two-model ensemble. Paired per-review S@99R difference versus the three-checkpoint ensemble -0.002 (95% CI -0.041 to +0.009): no clear difference. An interval that includes zero does not by itself show equivalence, and no equivalence margin is defined here.",
     "members": [
       {
         "name": "pubmedbert_stratified",

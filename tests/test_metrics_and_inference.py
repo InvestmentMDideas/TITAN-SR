@@ -139,7 +139,7 @@ class InferenceCompatibilityTests(unittest.TestCase):
                         "label": "1",
                     }
                 )
-            reviews = inference.load_reviews(
+            reviews, _ = inference.load_reviews(
                 path, "review_id,criteria,title,abstract,label"
             )
         self.assertEqual(reviews["r1"]["titles"], ["A useful title"])

@@ -84,10 +84,26 @@ Add `--input data/reconstructed/trackb.csv` when you have built Track B rows fro
 
 This writes `train.csv`, `val.csv`, `test.csv`, and `materialization.audit.json`. The default rules are:
 
-1. map manifest IDs to source-prefixed split IDs;
-2. collapse repeated same-label review/PMID rows;
-3. exclude every row for a review/PMID key with conflicting labels rather than invent an adjudication;
-4. when a PMID appears across splits, keep all occurrences only in the highest-priority split (`test`, then `val`, then `train`); and
-5. add deterministic `row_id`, `split_assignment_id`, and `split` fields.
+1. map manifest IDs to source-prefixed split IDs. A row with a known `source` resolves only within that source, and an assignment that declares a different source is an error; only rows without a source try every prefix, and must match exactly one assignment;
+2. exclude rows whose candidate PMID is the review's own PMID (a `review_pmid` column, or a Track B `<PMID>.pdf` file name; `--self-matches keep` retains them);
+3. collapse repeated same-label rows for one resolved review and citation (review IDs are whitespace-trimmed and numeric PMIDs compared without leading zeros), counting duplicates whose title, abstract or criteria differ;
+4. exclude every row for a review/PMID key with conflicting labels rather than invent an adjudication;
+5. when a PMID appears across splits, keep all occurrences only in the highest-priority split (`test`, then `val`, then `train`); and
+6. add deterministic `row_id`, `split_assignment_id`, and `split` fields.
+
+Rows without a citation identifier cannot be deduplicated or checked for cross-split overlap. They are kept and counted (rows, positives, reviews) by default; `--blank-keys exclude` or `--blank-keys error` is stricter. Each input file's header is checked on its own. The audit's `retained_by_split` gives the effective cohort for each split: reviews with input rows, reviews retained, reviews emptied by cleaning, and input and retained positive rows.
+
+### Label issues in the released manifests
+
+Applied to the two released manifests alone (413,988 rows), the default rules exclude:
+
+| rule | effect |
+|---|---|
+| self-matches (Track B file name equals candidate PMID) | 289 rows (77 positive) in 181 reviews |
+| conflicting labels | Track B has 86 review/PMID keys with both labels in 70 reviews (120 negative and 107 positive rows); 23 of these keys are self-matches, so 63 keys (127 rows, 64 positive) remain for this rule. PMC has none. |
+| same-label duplicates | 158 rows collapsed |
+| cross-split PMIDs | 22,263 PMIDs; 38,559 training and 4,082 validation rows removed |
+
+leaving 370,773 rows (244,484 train, 34,263 validation, 92,026 test). The per-review `n_items` in the split file is lower than the manifest row count for 7,269 PMC and Track B reviews (49,139 rows in total), and never higher.
 
 These defaults prevent cross-split citation overlap but do not supply the missing Chan records. When Chan data are acquired, normalize them to the same CSV schema (including `source=chan` and a stable citation identifier), add another `--input`, and review the generated audit before training.

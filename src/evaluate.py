@@ -18,6 +18,15 @@ from sklearn.metrics import roc_auc_score
 
 
 def _validated_arrays(labels, scores):
+    """Check shape, binary labels, and finite scores in [0, 1].
+
+    Scores are ensemble probabilities or decision-adjusted chatbot scores, both
+    defined on [0, 1]; a value outside that range (for example a chatbot
+    confidence of 1.2) or a missing score (``null`` from a failed call) is an
+    upstream error and is rejected rather than ranked.
+    """
+    if any(value is None for value in np.asarray(scores, dtype=object).ravel()):
+        raise ValueError("scores contain null values (failed or missing predictions)")
     labels = np.asarray(labels)
     scores = np.asarray(scores, dtype=float)
     if labels.ndim != 1 or scores.ndim != 1 or len(labels) != len(scores):
@@ -28,6 +37,8 @@ def _validated_arrays(labels, scores):
         raise ValueError("labels must contain only 0 and 1")
     if not np.isfinite(scores).all():
         raise ValueError("scores must all be finite")
+    if ((scores < 0) | (scores > 1)).any():
+        raise ValueError("scores must lie in [0, 1]")
     return labels.astype(np.int8), scores
 
 
@@ -132,6 +143,13 @@ def evaluate(data, bootstrap=10_000, seed=42, score_key="score"):
                 "specificity_at_99_recall": point99["specificity"],
                 "work_saved_at_95_recall": point95["work_saved_at_recall"],
                 "wss_at_95_recall": point95["wss_at_recall"],
+                # Ties and small positive counts can push achieved recall above target.
+                "achieved_recall_at_95_target": point95["achieved_recall"],
+                "threshold_at_95_target": point95["threshold"],
+                "screened_at_95_target": point95["screened"],
+                "achieved_recall_at_99_target": point99["achieved_recall"],
+                "threshold_at_99_target": point99["threshold"],
+                "screened_at_99_target": point99["screened"],
             }
         )
 
