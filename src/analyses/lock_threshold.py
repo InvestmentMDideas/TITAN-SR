@@ -12,15 +12,30 @@ import json
 import numpy as np
 
 
+def validated_review(review_id, review):
+    """Return (labels, scores) after checking shape, binary labels and finite scores.
+
+    Applied identically to validation and holdout data so that malformed input
+    (for example a label of 2 or a NaN score) raises instead of silently
+    changing positive counts or recall.
+    """
+    labels = np.asarray(review["labels"])
+    scores = np.asarray(review["score"], dtype=float)
+    if labels.ndim != 1 or labels.shape != scores.shape:
+        raise ValueError(
+            f"review {review_id!r} must have equally sized one-dimensional labels and scores"
+        )
+    if not np.isin(labels, (0, 1)).all():
+        raise ValueError(f"review {review_id!r} has labels that are not binary 0/1")
+    if not np.isfinite(scores).all():
+        raise ValueError(f"review {review_id!r} has non-finite scores")
+    return labels.astype(int), scores
+
+
 def positive_scores(score_data):
     values = []
-    for review in score_data.values():
-        labels = np.asarray(review["labels"])
-        scores = np.asarray(review["score"], dtype=float)
-        if labels.shape != scores.shape:
-            raise ValueError("every review must have equally sized labels and scores")
-        if not np.isin(labels, (0, 1)).all() or not np.isfinite(scores).all():
-            raise ValueError("labels must be binary and scores must be finite")
+    for review_id, review in score_data.items():
+        labels, scores = validated_review(review_id, review)
         values.extend(scores[labels == 1].tolist())
     if not values:
         raise ValueError("validation scores contain no positive records")
@@ -37,10 +52,7 @@ def threshold_at_recall(scores, target_recall):
 def holdout_counts(score_data, threshold):
     counts = []
     for review_id, review in score_data.items():
-        labels = np.asarray(review["labels"])
-        scores = np.asarray(review["score"], dtype=float)
-        if labels.shape != scores.shape:
-            raise ValueError(f"review {review_id!r} has mismatched labels and scores")
+        labels, scores = validated_review(review_id, review)
         n_positive = int(labels.sum())
         if n_positive:
             recalled = int((scores[labels == 1] >= threshold).sum())
@@ -48,6 +60,32 @@ def holdout_counts(score_data, threshold):
     if not counts:
         raise ValueError("holdout scores contain no positive records")
     return counts
+
+
+def holdout_screening(score_data, threshold):
+    """Pooled specificity and screening workload at the locked threshold.
+
+    Counts every validated holdout record, including reviews with no positives,
+    so the deployment cost of the locked threshold is reported beside recall.
+    """
+    n_records = n_negative = screened = negatives_screened = 0
+    for review_id, review in score_data.items():
+        labels, scores = validated_review(review_id, review)
+        flagged = scores >= threshold
+        n_records += labels.size
+        n_negative += int((labels == 0).sum())
+        screened += int(flagged.sum())
+        negatives_screened += int((flagged & (labels == 0)).sum())
+    if not n_records:
+        raise ValueError("holdout scores contain no records")
+    specificity = (n_negative - negatives_screened) / n_negative if n_negative else float("nan")
+    return {
+        "n_records": n_records,
+        "n_negative": n_negative,
+        "screened": screened,
+        "specificity": specificity,
+        "fraction_screened": screened / n_records,
+    }
 
 
 def main():
@@ -71,6 +109,7 @@ def main():
     threshold = threshold_at_recall(validation_positive, args.target_recall)
     validation_recall = float((validation_positive >= threshold).mean())
     counts = holdout_counts(holdout, threshold)
+    screening = holdout_screening(holdout, threshold)
     positives = np.asarray([row[1] for row in counts], dtype=int)
     recalled = np.asarray([row[2] for row in counts], dtype=int)
     pooled = recalled.sum() / positives.sum()
@@ -91,6 +130,11 @@ def main():
         f"holdout pooled recall {pooled:.4f} "
         f"[95% CI {np.percentile(bootstrap_recall, 2.5):.4f}, "
         f"{np.percentile(bootstrap_recall, 97.5):.4f}]"
+    )
+    print(
+        f"holdout pooled specificity {screening['specificity']:.4f}; "
+        f"screened {screening['screened']}/{screening['n_records']} records "
+        f"({screening['fraction_screened']:.4f}) at the locked threshold"
     )
     print(
         f"per-review recall median {np.median(per_review):.3f}, min {per_review.min():.3f}, "

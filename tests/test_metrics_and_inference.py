@@ -50,6 +50,49 @@ class FixedRecallMetricTests(unittest.TestCase):
         self.assertEqual(threshold, 0.5)
         self.assertEqual(float((positive_scores >= threshold).mean()), 1.0)
 
+    def test_holdout_rejects_non_binary_labels(self):
+        data = {"r": {"labels": [1, 2], "score": [0.9, 0.1]}}
+        with self.assertRaisesRegex(ValueError, "not binary"):
+            lock_threshold.holdout_counts(data, 0.5)
+        with self.assertRaisesRegex(ValueError, "not binary"):
+            lock_threshold.holdout_screening(data, 0.5)
+
+    def test_holdout_rejects_non_finite_scores(self):
+        for bad in (float("nan"), float("inf")):
+            data = {"r": {"labels": [1, 0], "score": [bad, 0.1]}}
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                lock_threshold.holdout_counts(data, 0.5)
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                lock_threshold.holdout_screening(data, 0.5)
+
+    def test_validation_and_holdout_share_one_validator(self):
+        data = {"r": {"labels": [1, 0], "score": [0.9, float("nan")]}}
+        for fn in (
+            lock_threshold.positive_scores,
+            lambda d: lock_threshold.holdout_counts(d, 0.5),
+        ):
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                fn(data)
+
+    def test_holdout_counts_on_clean_data_are_unchanged(self):
+        data = {
+            "a": {"labels": [1, 1, 0], "score": [0.9, 0.4, 0.6]},
+            "b": {"labels": [0, 0], "score": [0.2, 0.7]},
+        }
+        self.assertEqual(lock_threshold.holdout_counts(data, 0.5), [("a", 2, 1)])
+
+    def test_holdout_screening_reports_specificity_and_workload(self):
+        data = {
+            "a": {"labels": [1, 1, 0], "score": [0.9, 0.4, 0.6]},
+            "b": {"labels": [0, 0], "score": [0.2, 0.7]},
+        }
+        result = lock_threshold.holdout_screening(data, 0.5)
+        self.assertEqual(result["n_records"], 5)
+        self.assertEqual(result["n_negative"], 3)
+        self.assertEqual(result["screened"], 3)
+        self.assertAlmostEqual(result["specificity"], 1 / 3)
+        self.assertAlmostEqual(result["fraction_screened"], 0.6)
+
     def test_output_names_distinguish_raw_work_saved_and_wss(self):
         result = evaluate.evaluate(
             {"r": {"labels": [1, 1, 0, 0], "score": [0.9, 0.5, 0.5, 0.1]}},

@@ -154,7 +154,7 @@ python src/analyses/lock_threshold.py \
   --target_recall 0.99
 ```
 
-The threshold is selected from validation positives and uses an inclusive `>=` comparator. All cutoff ties are retained, and the command prints the achieved validation recall rather than assuming it equals the requested target.
+The threshold is selected from validation positives and uses an inclusive `>=` comparator. All cutoff ties are retained, and the command prints the achieved validation recall rather than assuming it equals the requested target. Validation and holdout data pass the same input check (equal-length one-dimensional arrays, binary 0/1 labels, finite scores), so malformed input raises an error. Alongside holdout recall, the command reports pooled specificity and the fraction of records screened at the locked threshold, the deployment cost of using that threshold unchanged.
 
 ## Tests
 
